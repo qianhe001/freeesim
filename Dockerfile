@@ -50,9 +50,11 @@ ENV DOMAIN=a-trust.at \
     NODE_NAME=esim \
     STATE_DIR=/etc/sing-box \
     LISTEN_PORT=443 \
+    PUBLIC_PORT="" \
     SUB_PATH=/sub \
     REALITY_PORT=9443 \
     HY2_PORT=443 \
+    HY2_PUBLIC_PORT="" \
     LISTEN="::" \
     SERVER_IP=""
 

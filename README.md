@@ -68,10 +68,12 @@ http://<VPS_IP>:443/sub
 |---|---|---|
 | `DOMAIN` | `a-trust.at` | 免流白名单域名：TLS SNI、证书 CN、hy2 伪装站都用它 |
 | `NODE_NAME` | `esim` | 节点链接 `#` 后备注（建议 ASCII） |
-| `LISTEN_PORT` | `443` | 对外 TCP 端口（nginx：reality + 订阅） |
+| `LISTEN_PORT` | `443` | 容器内 nginx TCP 监听端口（reality + 订阅） |
+| `PUBLIC_PORT` | 同 `LISTEN_PORT` | 对外显示的 TCP 端口；平台做了端口映射（外部端口 ≠ 容器端口）时填外部端口 |
 | `SUB_PATH` | `/sub` | 订阅路径 |
 | `REALITY_PORT` | `9443` | sing-box reality 内部端口，只听 `127.0.0.1`，不用对外开放 |
-| `HY2_PORT` | `443` | 对外 UDP 端口（hysteria2） |
+| `HY2_PORT` | `443` | 容器内 UDP 监听端口（hysteria2） |
+| `HY2_PUBLIC_PORT` | 同 `HY2_PORT` | 对外显示的 UDP 端口；平台映射了外部 UDP 端口时填外部端口 |
 | `LISTEN` | `::` | hysteria2 监听地址，VPS 禁用 IPv6 时改成 `0.0.0.0` |
 | `SERVER_IP` | 自动探测 | 链接/订阅里显示的服务器 IP/域名，探测失败时手动指定 |
 | `SB_DRY_RUN` | `0` | `1` = 只生成配置和链接，不启动进程 |
@@ -118,6 +120,24 @@ docker run -d --name esim-node --network host --restart unless-stopped \
   -e SERVER_IP=你的VPS_IP或域名 \
   ghcr.io/qianhe001/freeesim:latest
 ```
+
+## 平台做了端口映射时（外部端口 ≠ 容器端口）
+
+有些 PaaS（如 Northflank）不允许把 443 设为公网端口，只能选一个容器端口（比如 8443）再由平台映射成随机的外部高位端口。这时用两对变量分开：
+
+- `LISTEN_PORT` / `HY2_PORT`：容器内监听端口（填你在平台里给容器填的端口）
+- `PUBLIC_PORT` / `HY2_PUBLIC_PORT`：平台分配的外部端口（节点链接、订阅地址里显示的就是它）
+- `SERVER_IP`：平台给的公网入口主机名或 IP
+
+例：容器端口 8443，平台映射 TCP 外部端口 31001、UDP 外部端口 31002：
+
+```bash
+-e LISTEN_PORT=8443 -e PUBLIC_PORT=31001 \
+-e HY2_PORT=8443 -e HY2_PUBLIC_PORT=31002 \
+-e SERVER_IP=p01--xxx.code.run
+```
+
+订阅地址会变成 `http://p01--xxx.code.run:31001/sub`。注意平台上端口协议必须选 **TCP / UDP 原始直通**，不能选 HTTP/HTTPS（否则 TLS 会被平台边缘终结，Reality 不通）。
 
 ## 防火墙
 

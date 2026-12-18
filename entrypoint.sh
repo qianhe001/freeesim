@@ -18,10 +18,12 @@ DOMAIN="${DOMAIN:-a-trust.at}"          # 免流白名单域名: TLS SNI / 证�
 NODE_NAME="${NODE_NAME:-esim}"          # 节点链接 # 后面的备注名(建议 ASCII)
 STATE_DIR="${STATE_DIR:-/etc/sing-box}" # 持久化目录
 SERVER_IP="${SERVER_IP:-}"              # 留空则自动探测本机公网 IPv4
-LISTEN_PORT="${LISTEN_PORT:-443}"       # 对外 TCP 端口 (nginx: reality + 订阅)
+LISTEN_PORT="${LISTEN_PORT:-443}"       # 容器内 nginx TCP 监听端口 (reality + 订阅)
+PUBLIC_PORT="${PUBLIC_PORT:-$LISTEN_PORT}" # 对外显示的 TCP 端口 (平台映射外部端口 != 容器端口时用)
 SUB_PATH="${SUB_PATH:-/sub}"            # 订阅路径, 如 /sub
 REALITY_PORT="${REALITY_PORT:-9443}"    # sing-box reality 内部端口 (只听 127.0.0.1)
-HY2_PORT="${HY2_PORT:-443}"             # 对外 UDP 端口 (hysteria2)
+HY2_PORT="${HY2_PORT:-443}"             # 容器内 UDP 监听端口 (hysteria2)
+HY2_PUBLIC_PORT="${HY2_PUBLIC_PORT:-$HY2_PORT}" # 对外显示的 UDP 端口 (平台映射外部端口 != 容器端口时用)
 LISTEN="${LISTEN:-::}"                  # hysteria2 监听地址; VPS 禁用 IPv6 时设为 0.0.0.0
 SB_BIN="${SB_BIN:-/usr/local/bin/sing-box}"
 SB_DRY_RUN="${SB_DRY_RUN:-0}"           # 1 = 只生成配置和链接, 不启动进程(调试用)
@@ -225,8 +227,8 @@ http {
 EOF
 
 # ---------- 5. 生成节点链接与订阅 ----------
-VLESS_URL="vless://${UUID}@${SERVER_IP}:${LISTEN_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${DOMAIN}&fp=firefox&pbk=${REALITY_PUB}&sid=${SHORT_ID}&type=tcp&headerType=none#${NODE_NAME}-reality"
-HY2_URL="hysteria2://${UUID}@${SERVER_IP}:${HY2_PORT}/?sni=${DOMAIN}&insecure=1&pinSHA256=${FINGERPRINT}&alpn=h3&obfs=none#${NODE_NAME}-hy2"
+VLESS_URL="vless://${UUID}@${SERVER_IP}:${PUBLIC_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${DOMAIN}&fp=firefox&pbk=${REALITY_PUB}&sid=${SHORT_ID}&type=tcp&headerType=none#${NODE_NAME}-reality"
+HY2_URL="hysteria2://${UUID}@${SERVER_IP}:${HY2_PUBLIC_PORT}/?sni=${DOMAIN}&insecure=1&pinSHA256=${FINGERPRINT}&alpn=h3&obfs=none#${NODE_NAME}-hy2"
 
 cat > "$STATE_DIR/url.txt" <<EOF
 ${VLESS_URL}
@@ -235,14 +237,14 @@ ${HY2_URL}
 EOF
 base64 -w0 "$STATE_DIR/url.txt" > "$STATE_DIR/sub.txt"
 
-SUB_URL="http://${SERVER_IP}:${LISTEN_PORT}${SUB_PATH}"
+SUB_URL="http://${SERVER_IP}:${PUBLIC_PORT}${SUB_PATH}"
 
 cat <<EOF
 
 ==================== esim-node 已就绪 ====================
 免流域名(SNI) : ${DOMAIN}
 服务器 IP     : ${SERVER_IP}
-端口          : TCP ${LISTEN_PORT} (reality + 订阅) | UDP ${HY2_PORT} (hysteria2)
+端口          : TCP ${PUBLIC_PORT} (reality + 订阅) | UDP ${HY2_PUBLIC_PORT} (hysteria2)   容器内监听: TCP ${LISTEN_PORT} / UDP ${HY2_PORT}
 订阅地址      : ${SUB_URL}   (明文 HTTP, 返回 base64; 也可用 /sub.txt)
 订阅文件      : ${STATE_DIR}/sub.txt
 
