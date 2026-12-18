@@ -26,6 +26,14 @@ LISTEN="${LISTEN:-::}"                  # hysteria2 监听地址; VPS 禁用 IPv
 SB_BIN="${SB_BIN:-/usr/local/bin/sing-box}"
 SB_DRY_RUN="${SB_DRY_RUN:-0}"           # 1 = 只生成配置和链接, 不启动进程(调试用)
 
+# 可选: 用环境变量固定身份 (不能挂 volume 的平台用, 重启后节点不变)
+UUID="${UUID:-}"                             # 固定 UUID
+REALITY_PRIVATE_KEY="${REALITY_PRIVATE_KEY:-}" # 固定 reality 私钥(base64url), 公钥自动推导
+REALITY_PUBLIC_KEY="${REALITY_PUBLIC_KEY:-}"   # 可选: 手动指定公钥
+SHORT_ID="${SHORT_ID:-}"                     # 固定 short_id(hex); 不填且用环境变量固定身份时默认空
+HY2_CERT_B64="${HY2_CERT_B64:-}"             # 可选: 固定 hy2 自签证书(base64), 需和 HY2_KEY_B64 一起给
+HY2_KEY_B64="${HY2_KEY_B64:-}"               # 可选: 固定 hy2 私钥(base64)
+
 log() { printf '[esim-node] %s\n' "$*"; }
 
 case "$SUB_PATH" in
@@ -35,29 +43,73 @@ esac
 
 mkdir -p "$STATE_DIR"
 
-# ---------- 1. 持久化状态: 只在首次启动时生成 ----------
-if [[ ! -s "$STATE_DIR/uuid" ]]; then
-  "$SB_BIN" generate uuid | tr -d '\r\n' > "$STATE_DIR/uuid"
-  echo >> "$STATE_DIR/uuid"
-fi
-UUID="$(tr -d '\r\n' < "$STATE_DIR/uuid")"
+# ---------- 1. 身份状态 ----------
+# 优先级: 环境变量 > 持久化目录里的文件 > 首次随机生成
+# 不能挂 volume 时, 把 UUID / REALITY_PRIVATE_KEY / SHORT_ID / HY2_CERT_B64+HY2_KEY_B64
+# 写进环境变量, 每次重启生成的链接就完全一致
+ENV_IDENTITY=0
+if [[ -n "$UUID" || -n "$REALITY_PRIVATE_KEY" ]]; then ENV_IDENTITY=1; fi
+log "identity source: uuid=$([[ -n "$UUID" ]] && echo env || echo auto) reality=$([[ -n "$REALITY_PRIVATE_KEY" ]] && echo env || echo auto) short_id=$([[ -n "$SHORT_ID" ]] && echo env || echo auto) hy2_cert=$([[ -n "$HY2_CERT_B64" ]] && echo env || echo auto)"
 
-if [[ ! -s "$STATE_DIR/reality.key" || ! -s "$STATE_DIR/reality.pub" ]]; then
+if [[ -n "$UUID" ]]; then
+  : # 用环境变量
+elif [[ -s "$STATE_DIR/uuid" ]]; then
+  UUID="$(tr -d '\r\n' < "$STATE_DIR/uuid")"
+else
+  UUID="$("$SB_BIN" generate uuid | tr -d '\r\n')"
+  printf '%s\n' "$UUID" > "$STATE_DIR/uuid"
+fi
+
+# 从 reality 私钥推导公钥 (X25519 PKCS8 -> SPKI), 这样只需要给 REALITY_PRIVATE_KEY
+derive_reality_pub() {
+  local priv="$1" b64 der
+  b64="$(printf '%s' "$priv" | tr '_-' '/+')"
+  while [ $(( ${#b64} % 4 )) -ne 0 ]; do b64="${b64}="; done
+  der="/tmp/esim-reality-priv.der"
+  { printf '\x30\x2e\x02\x01\x00\x30\x05\x06\x03\x2b\x65\x6e\x04\x22\x04\x20'; printf '%s' "$b64" | base64 -d; } > "$der"
+  openssl pkey -inform DER -in "$der" -pubout -outform DER 2>/dev/null \
+    | tail -c 32 | base64 | tr '+/' '-_' | tr -d '=\r\n'
+  rm -f "$der"
+}
+
+if [[ -n "$REALITY_PRIVATE_KEY" ]]; then
+  REALITY_PRIV="$REALITY_PRIVATE_KEY"
+  if [[ -n "$REALITY_PUBLIC_KEY" ]]; then
+    REALITY_PUB="$REALITY_PUBLIC_KEY"
+  else
+    REALITY_PUB="$(derive_reality_pub "$REALITY_PRIV")"
+  fi
+elif [[ -s "$STATE_DIR/reality.key" && -s "$STATE_DIR/reality.pub" ]]; then
+  REALITY_PRIV="$(tr -d '\r\n' < "$STATE_DIR/reality.key")"
+  REALITY_PUB="$(tr -d '\r\n' < "$STATE_DIR/reality.pub")"
+else
   kp="$("$SB_BIN" generate reality-keypair)"
-  printf '%s\n' "$kp" | awk -F': ' '/^PrivateKey:/{print $2}' | tr -d '\r' > "$STATE_DIR/reality.key"
-  printf '%s\n' "$kp" | awk -F': ' '/^PublicKey:/{print $2}' | tr -d '\r' > "$STATE_DIR/reality.pub"
+  REALITY_PRIV="$(printf '%s\n' "$kp" | awk -F': ' '/^PrivateKey:/{print $2}' | tr -d '\r\n')"
+  REALITY_PUB="$(printf '%s\n' "$kp" | awk -F': ' '/^PublicKey:/{print $2}' | tr -d '\r\n')"
+  printf '%s\n' "$REALITY_PRIV" > "$STATE_DIR/reality.key"
+  printf '%s\n' "$REALITY_PUB" > "$STATE_DIR/reality.pub"
 fi
-REALITY_PRIV="$(tr -d '\r\n' < "$STATE_DIR/reality.key")"
-REALITY_PUB="$(tr -d '\r\n' < "$STATE_DIR/reality.pub")"
+if [[ -z "$REALITY_PRIV" || -z "$REALITY_PUB" ]]; then
+  log "ERROR: reality 密钥无效 (检查 REALITY_PRIVATE_KEY / REALITY_PUBLIC_KEY)"
+  exit 1
+fi
 
-if [[ ! -s "$STATE_DIR/short_id" ]]; then
-  openssl rand -hex 4 | tr -d '\r\n' > "$STATE_DIR/short_id"
-  echo >> "$STATE_DIR/short_id"
+if [[ -n "$SHORT_ID" ]]; then
+  : # 用环境变量
+elif [[ -s "$STATE_DIR/short_id" ]]; then
+  SHORT_ID="$(tr -d '\r\n' < "$STATE_DIR/short_id")"
+elif [[ "$ENV_IDENTITY" == "1" ]]; then
+  SHORT_ID=""   # 环境变量固定身份 + 无卷: 默认空 short_id, 保证链接不变
+else
+  SHORT_ID="$(openssl rand -hex 4)"
+  printf '%s\n' "$SHORT_ID" > "$STATE_DIR/short_id"
 fi
-SHORT_ID="$(tr -d '\r\n' < "$STATE_DIR/short_id")"
 
 # 自签证书(CN=DOMAIN)。所有协议都靠 insecure/跳过校验 + 证书指纹, 不需要真证书
-if [[ ! -s "$STATE_DIR/cert.pem" || ! -s "$STATE_DIR/key.pem" ]]; then
+if [[ -n "$HY2_CERT_B64" && -n "$HY2_KEY_B64" ]]; then
+  printf '%s' "$HY2_CERT_B64" | base64 -d > "$STATE_DIR/cert.pem"
+  printf '%s' "$HY2_KEY_B64"  | base64 -d > "$STATE_DIR/key.pem"
+elif [[ ! -s "$STATE_DIR/cert.pem" || ! -s "$STATE_DIR/key.pem" ]]; then
   openssl ecparam -genkey -name prime256v1 -out "$STATE_DIR/key.pem" 2>/dev/null
   openssl req -new -x509 -days 3650 -key "$STATE_DIR/key.pem" -out "$STATE_DIR/cert.pem" \
     -subj "/CN=${DOMAIN}" 2>/dev/null

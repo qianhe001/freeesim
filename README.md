@@ -73,10 +73,51 @@ http://<VPS_IP>:443/sub
 | `REALITY_PORT` | `9443` | sing-box reality 内部端口，只听 `127.0.0.1`，不用对外开放 |
 | `HY2_PORT` | `443` | 对外 UDP 端口（hysteria2） |
 | `LISTEN` | `::` | hysteria2 监听地址，VPS 禁用 IPv6 时改成 `0.0.0.0` |
-| `SERVER_IP` | 自动探测 | 链接/订阅里显示的服务器 IP，探测失败时手动指定 |
+| `SERVER_IP` | 自动探测 | 链接/订阅里显示的服务器 IP/域名，探测失败时手动指定 |
 | `SB_DRY_RUN` | `0` | `1` = 只生成配置和链接，不启动进程 |
+| `UUID` | 首次随机 | 固定节点 UUID（不能挂 volume 时用） |
+| `REALITY_PRIVATE_KEY` | 首次随机 | 固定 reality 私钥（base64url），公钥自动推导 |
+| `REALITY_PUBLIC_KEY` | 自动推导 | 可选，手动指定公钥（一般不用填） |
+| `SHORT_ID` | 随机 8 位 hex | 固定 short_id；用环境变量固定身份且没填时默认空 |
+| `HY2_CERT_B64` | 首次自签 | 固定 hy2 证书（`base64 -w0 cert.pem`），需和 `HY2_KEY_B64` 一起给 |
+| `HY2_KEY_B64` | 首次自签 | 固定 hy2 私钥（`base64 -w0 key.pem`） |
 
 换 Jetpac eSIM 时直接改 `DOMAIN`，比如 `-e DOMAIN=maps.google.com`。
+
+## 不能挂 volume 时：用环境变量固定身份
+
+身份优先级：环境变量 > `data/` 里的文件 > 首次随机生成。平台不给挂载（比如一些 PaaS）时，把下面这些一次性生成好写进环境变量，重启/重建后两条链接和订阅内容都不变：
+
+```bash
+# 1) UUID（任意 UUID 即可）
+UUID=$(cat /proc/sys/kernel/random/uuid)
+
+# 2) reality 私钥（用镜像里的 sing-box 生成，公钥会自动从私钥推导，不用填）
+docker run --rm --entrypoint sing-box ghcr.io/qianhe001/freeesim:latest generate reality-keypair
+# 记下 PrivateKey: 后面那串 -> REALITY_PRIVATE_KEY
+
+# 3) short_id（任意 8 位 hex，或留空）
+SHORT_ID=c56675de
+
+# 4) hy2 自签证书（不给的话每次重启 hy2 链接会变，reality 不受影响）
+openssl ecparam -genkey -name prime256v1 -out key.pem
+openssl req -new -x509 -days 3650 -key key.pem -out cert.pem -subj "/CN=a-trust.at"
+base64 -w0 cert.pem   # -> HY2_CERT_B64
+base64 -w0 key.pem    # -> HY2_KEY_B64
+```
+
+然后：
+
+```bash
+docker run -d --name esim-node --network host --restart unless-stopped \
+  -e DOMAIN=a-trust.at \
+  -e UUID=11111111-2222-3333-4444-555555555555 \
+  -e REALITY_PRIVATE_KEY=你的PrivateKey \
+  -e SHORT_ID=c56675de \
+  -e HY2_CERT_B64=... -e HY2_KEY_B64=... \
+  -e SERVER_IP=你的VPS_IP或域名 \
+  ghcr.io/qianhe001/freeesim:latest
+```
 
 ## 防火墙
 
