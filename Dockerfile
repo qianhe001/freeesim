@@ -1,7 +1,14 @@
 # syntax=docker/dockerfile:1
 # ============================================================
-# esim-node: sing-box 多协议节点镜像（vless-reality / hysteria2 / tuic / anytls）
+# esim-node: sing-box 节点镜像（vless-reality / hysteria2）+ 443 端口 /sub 订阅
 # 默认把 TLS SNI / 自签证书 CN / hy2 伪装站全部设为 a-trust.at
+#
+# 端口模型（全部走 443）:
+#   TCP 443 -> nginx(ssl_preread)
+#                ├─ 无 SNI / 明文 HTTP  -> 127.0.0.1:8080 订阅服务 (GET /sub)
+#                └─ 带 SNI (a-trust.at) -> 127.0.0.1:9443 sing-box vless-reality
+#   UDP 443 -> sing-box hysteria2
+#
 # 用法:
 #   docker build -t esim-node:latest .
 #   docker run -d --name esim-node --network host --restart unless-stopped \
@@ -18,7 +25,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends ca-certificates curl openssl; \
+    apt-get install -y --no-install-recommends ca-certificates curl openssl nginx libnginx-mod-stream; \
     rm -rf /var/lib/apt/lists/*
 
 # 安装 sing-box 官方二进制
@@ -42,16 +49,17 @@ RUN chmod +x /entrypoint.sh
 ENV DOMAIN=a-trust.at \
     NODE_NAME=esim \
     STATE_DIR=/etc/sing-box \
-    REALITY_PORT=443 \
+    LISTEN_PORT=443 \
+    SUB_PATH=/sub \
+    REALITY_PORT=9443 \
     HY2_PORT=443 \
-    TUIC_PORT=8443 \
-    ANYTLS_PORT=8444 \
+    LISTEN="::" \
     SERVER_IP=""
 
-# 持久化: UUID / reality 密钥 / 自签证书 / config.json / url.txt / sub.txt
+# 持久化: UUID / reality 密钥 / 自签证书 / config.json / nginx.conf / url.txt / sub.txt
 VOLUME ["/etc/sing-box"]
 
-# 说明: 建议 --network host 运行；bridge 模式下需自行映射以下端口
-EXPOSE 443/tcp 443/udp 8443/udp 8444/tcp
+# 对外只需要 443（TCP 给 reality+订阅，UDP 给 hysteria2）
+EXPOSE 443/tcp 443/udp
 
 ENTRYPOINT ["/entrypoint.sh"]

@@ -1,8 +1,16 @@
 #!/usr/bin/env bash
 # ============================================================
 # esim-node 入口脚本
-# 启动时: 生成/复用 UUID、reality 密钥、自签证书 -> 渲染 config.json
-#        -> 输出节点链接与订阅 -> 前台运行 sing-box (PID 1)
+# 启动时: 生成/复用 UUID、reality 密钥、自签证书
+#        -> 渲染 sing-box config.json (vless-reality + hysteria2)
+#        -> 渲染 nginx.conf (TCP 443 按 SNI 分流: reality / 订阅 HTTP)
+#        -> 输出节点链接与订阅 -> 启动 nginx + sing-box
+#
+# 端口模型:
+#   TCP ${LISTEN_PORT} -> nginx ssl_preread
+#        ├─ 无 SNI / 明文 HTTP      -> 127.0.0.1:8080  (GET ${SUB_PATH} 返回 base64 订阅)
+#        └─ 带 SNI (a-trust.at 等)  -> 127.0.0.1:${REALITY_PORT} sing-box vless-reality
+#   UDP ${HY2_PORT}    -> sing-box hysteria2
 # ============================================================
 set -euo pipefail
 
@@ -10,15 +18,20 @@ DOMAIN="${DOMAIN:-a-trust.at}"          # 免流白名单域名: TLS SNI / 证�
 NODE_NAME="${NODE_NAME:-esim}"          # 节点链接 # 后面的备注名(建议 ASCII)
 STATE_DIR="${STATE_DIR:-/etc/sing-box}" # 持久化目录
 SERVER_IP="${SERVER_IP:-}"              # 留空则自动探测本机公网 IPv4
-REALITY_PORT="${REALITY_PORT:-443}"     # TCP
-HY2_PORT="${HY2_PORT:-443}"             # UDP
-TUIC_PORT="${TUIC_PORT:-8443}"          # UDP
-ANYTLS_PORT="${ANYTLS_PORT:-8444}"      # TCP
+LISTEN_PORT="${LISTEN_PORT:-443}"       # 对外 TCP 端口 (nginx: reality + 订阅)
+SUB_PATH="${SUB_PATH:-/sub}"            # 订阅路径, 如 /sub
+REALITY_PORT="${REALITY_PORT:-9443}"    # sing-box reality 内部端口 (只听 127.0.0.1)
+HY2_PORT="${HY2_PORT:-443}"             # 对外 UDP 端口 (hysteria2)
+LISTEN="${LISTEN:-::}"                  # hysteria2 监听地址; VPS 禁用 IPv6 时设为 0.0.0.0
 SB_BIN="${SB_BIN:-/usr/local/bin/sing-box}"
-LISTEN="${LISTEN:-::}"                  # 监听地址；VPS 禁用 IPv6 时设为 0.0.0.0
-SB_DRY_RUN="${SB_DRY_RUN:-0}"           # 1 = 只生成配置和链接，不启动 sing-box(调试用)
+SB_DRY_RUN="${SB_DRY_RUN:-0}"           # 1 = 只生成配置和链接, 不启动进程(调试用)
 
 log() { printf '[esim-node] %s\n' "$*"; }
+
+case "$SUB_PATH" in
+  /*) ;;
+  *) SUB_PATH="/${SUB_PATH}" ;;
+esac
 
 mkdir -p "$STATE_DIR"
 
@@ -81,7 +94,7 @@ cat > "$CONFIG" <<EOF
     {
       "type": "vless",
       "tag": "vless-reality",
-      "listen": "${LISTEN}",
+      "listen": "127.0.0.1",
       "listen_port": ${REALITY_PORT},
       "users": [ { "uuid": "${UUID}", "flow": "xtls-rprx-vision" } ],
       "tls": {
@@ -109,34 +122,6 @@ cat > "$CONFIG" <<EOF
         "certificate_path": "${STATE_DIR}/cert.pem",
         "key_path": "${STATE_DIR}/key.pem"
       }
-    },
-    {
-      "type": "tuic",
-      "tag": "tuic",
-      "listen": "${LISTEN}",
-      "listen_port": ${TUIC_PORT},
-      "users": [ { "uuid": "${UUID}", "password": "${UUID}" } ],
-      "congestion_control": "bbr",
-      "tls": {
-        "enabled": true,
-        "server_name": "${DOMAIN}",
-        "alpn": [ "h3" ],
-        "certificate_path": "${STATE_DIR}/cert.pem",
-        "key_path": "${STATE_DIR}/key.pem"
-      }
-    },
-    {
-      "type": "anytls",
-      "tag": "anytls",
-      "listen": "${LISTEN}",
-      "listen_port": ${ANYTLS_PORT},
-      "users": [ { "password": "${UUID}" } ],
-      "tls": {
-        "enabled": true,
-        "server_name": "${DOMAIN}",
-        "certificate_path": "${STATE_DIR}/cert.pem",
-        "key_path": "${STATE_DIR}/key.pem"
-      }
     }
   ],
   "outbounds": [ { "type": "direct", "tag": "direct" } ]
@@ -145,48 +130,91 @@ EOF
 
 "$SB_BIN" check -c "$CONFIG"
 
-# ---------- 4. 生成节点链接与订阅 ----------
-VLESS_URL="vless://${UUID}@${SERVER_IP}:${REALITY_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${DOMAIN}&fp=firefox&pbk=${REALITY_PUB}&sid=${SHORT_ID}&type=tcp&headerType=none#${NODE_NAME}-reality"
+# ---------- 4. 渲染 nginx 配置 (443 TCP 分流) ----------
+NGINX_CONF="$STATE_DIR/nginx.conf"
+cat > "$NGINX_CONF" <<EOF
+worker_processes auto;
+pid /tmp/esim-nginx.pid;
+error_log /dev/stderr warn;
+include /etc/nginx/modules-enabled/*.conf;
+
+events { worker_connections 1024; }
+
+stream {
+    # 无 SNI(明文 HTTP / 直接 IP 访问) -> 订阅 HTTP 服务; 其余 TLS(SNI=a-trust.at) -> reality
+    map \$ssl_preread_server_name \$esim_backend {
+        ""      127.0.0.1:8080;
+        default 127.0.0.1:${REALITY_PORT};
+    }
+    server {
+        listen ${LISTEN_PORT};
+        ssl_preread on;
+        proxy_pass \$esim_backend;
+        proxy_connect_timeout 5s;
+        proxy_timeout 3600s;
+    }
+}
+
+http {
+    access_log off;
+    client_body_temp_path /tmp/esim-nginx-client;
+    proxy_temp_path /tmp/esim-nginx-proxy;
+    fastcgi_temp_path /tmp/esim-nginx-fastcgi;
+    uwsgi_temp_path /tmp/esim-nginx-uwsgi;
+    scgi_temp_path /tmp/esim-nginx-scgi;
+    server {
+        listen 127.0.0.1:8080;
+        server_name _;
+        location = ${SUB_PATH} { alias ${STATE_DIR}/sub.txt; default_type text/plain; }
+        location = /sub.txt { alias ${STATE_DIR}/sub.txt; default_type text/plain; }
+        location / { return 404; }
+    }
+}
+EOF
+
+# ---------- 5. 生成节点链接与订阅 ----------
+VLESS_URL="vless://${UUID}@${SERVER_IP}:${LISTEN_PORT}?encryption=none&flow=xtls-rprx-vision&security=reality&sni=${DOMAIN}&fp=firefox&pbk=${REALITY_PUB}&sid=${SHORT_ID}&type=tcp&headerType=none#${NODE_NAME}-reality"
 HY2_URL="hysteria2://${UUID}@${SERVER_IP}:${HY2_PORT}/?sni=${DOMAIN}&insecure=1&pinSHA256=${FINGERPRINT}&alpn=h3&obfs=none#${NODE_NAME}-hy2"
-TUIC_URL="tuic://${UUID}:${UUID}@${SERVER_IP}:${TUIC_PORT}?sni=${DOMAIN}&congestion_control=bbr&udp_relay_mode=native&alpn=h3&allow_insecure=1#${NODE_NAME}-tuic"
-ANYTLS_URL="anytls://${UUID}@${SERVER_IP}:${ANYTLS_PORT}?insecure=1&sni=${DOMAIN}#${NODE_NAME}-anytls"
 
 cat > "$STATE_DIR/url.txt" <<EOF
 ${VLESS_URL}
 
 ${HY2_URL}
-
-${TUIC_URL}
-
-${ANYTLS_URL}
 EOF
 base64 -w0 "$STATE_DIR/url.txt" > "$STATE_DIR/sub.txt"
+
+SUB_URL="http://${SERVER_IP}:${LISTEN_PORT}${SUB_PATH}"
 
 cat <<EOF
 
 ==================== esim-node 已就绪 ====================
 免流域名(SNI) : ${DOMAIN}
 服务器 IP     : ${SERVER_IP}
-端口          : reality ${REALITY_PORT}/tcp | hy2 ${HY2_PORT}/udp | tuic ${TUIC_PORT}/udp | anytls ${ANYTLS_PORT}/tcp
-订阅文件      : ${STATE_DIR}/sub.txt  (base64, 对应 ${STATE_DIR}/url.txt)
+端口          : TCP ${LISTEN_PORT} (reality + 订阅) | UDP ${HY2_PORT} (hysteria2)
+订阅地址      : ${SUB_URL}   (明文 HTTP, 返回 base64; 也可用 /sub.txt)
+订阅文件      : ${STATE_DIR}/sub.txt
 
 [reality]
 ${VLESS_URL}
 
 [hy2]
 ${HY2_URL}
-
-[tuic]
-${TUIC_URL}
-
-[anytls]
-${ANYTLS_URL}
 ==========================================================
 EOF
 
 if [[ "$SB_DRY_RUN" == "1" ]]; then
-  log "SB_DRY_RUN=1, 跳过启动 sing-box"
+  log "SB_DRY_RUN=1, 跳过启动 nginx / sing-box"
   exit 0
+fi
+
+# ---------- 6. 启动 nginx (TCP 443 分流) + sing-box (PID 1) ----------
+log "启动 nginx: TCP ${LISTEN_PORT} -> SNI: reality(127.0.0.1:${REALITY_PORT}) / 其余: 订阅 HTTP(127.0.0.1:8080)"
+nginx -c "$NGINX_CONF" -g "daemon off;" &
+NGINX_PID=$!
+sleep 0.5
+if ! kill -0 "$NGINX_PID" 2>/dev/null; then
+  log "ERROR: nginx 启动失败, 请检查上面的日志"
+  exit 1
 fi
 
 log "启动 sing-box ..."
