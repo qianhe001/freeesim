@@ -21,14 +21,17 @@ RUN set -eux; \
     apt-get install -y --no-install-recommends ca-certificates curl openssl; \
     rm -rf /var/lib/apt/lists/*
 
-# 安装 sing-box 官方静态二进制
+# 安装 sing-box 官方二进制
+# 用 -musl 包：它是完全静态链接的单个文件，不依赖 glibc 版本，也不需要旁边的 libcronet.so。
+# （普通 linux-<arch> 包是动态链接的，运行时要加载同目录的 libcronet.so，
+#   在容器里只拷贝 sing-box 会报 "error while loading shared libraries" 并以 127 退出）
 RUN set -eux; \
-    url="${GH_BASE}/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-${TARGETARCH}.tar.gz"; \
+    url="${GH_BASE}/SagerNet/sing-box/releases/download/v${SING_BOX_VERSION}/sing-box-${SING_BOX_VERSION}-linux-${TARGETARCH}-musl.tar.gz"; \
     echo "downloading: $url"; \
     curl -fsSL --retry 3 --retry-delay 2 "$url" -o /tmp/sing-box.tar.gz; \
     mkdir -p /tmp/sb; \
     tar -xzf /tmp/sing-box.tar.gz -C /tmp/sb; \
-    install -m 0755 "/tmp/sb/sing-box-${SING_BOX_VERSION}-linux-${TARGETARCH}/sing-box" /usr/local/bin/sing-box; \
+    install -m 0755 "/tmp/sb/sing-box-${SING_BOX_VERSION}-linux-${TARGETARCH}-musl/sing-box" /usr/local/bin/sing-box; \
     rm -rf /tmp/sb /tmp/sing-box.tar.gz; \
     sing-box version
 
